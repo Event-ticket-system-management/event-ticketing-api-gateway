@@ -400,3 +400,244 @@ jobs:
           fi
 
           echo "Rendered Deployment image verified successfully"
+
+      - name: Verify Latest Application Release
+        shell: bash
+        run: |
+          SOURCE_REPOSITORY_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+
+          LATEST_MAIN_SHA=$(git ls-remote \
+            "$SOURCE_REPOSITORY_URL" \
+            refs/heads/main |
+            awk '{print $1}')
+
+          if [[ ! "$LATEST_MAIN_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::Unable to determine latest main commit"
+            exit 1
+          fi
+
+          echo "Release commit: $GITHUB_SHA"
+          echo "Latest main commit: $LATEST_MAIN_SHA"
+
+          if [[ "$GITHUB_SHA" != "$LATEST_MAIN_SHA" ]]; then
+            echo "::error::Stale release detected. GitOps update blocked."
+            exit 1
+          fi
+
+          echo "Latest application release verified successfully"
+
+      - name: Detect GitOps Configuration Changes
+        id: changes
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          VALUES_FILE="argocd/environments/dev/values/api-gateway-values.yaml"
+
+          CHANGED_FILES=$(git status --porcelain)
+
+          if [[ -z "$CHANGED_FILES" ]]; then
+            echo "No GitOps configuration changes required"
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$CHANGED_FILES" != " M $VALUES_FILE" ]]; then
+            echo "::error::Unexpected repository changes detected"
+            git status --short
+            exit 1
+          fi
+
+          echo "GitOps configuration changes detected"
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+          git diff --stat -- "$VALUES_FILE"
+
+      - name: Configure Git Bot Identity
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: infrastructure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.gitops-token.outputs.token }}
+          APP_SLUG: ${{ steps.gitops-token.outputs.app-slug }}
+        run: |
+          BOT_NAME="${APP_SLUG}[bot]"
+
+          BOT_USER_ID=$(gh api "/users/${BOT_NAME}" --jq '.id')
+
+          if [[ ! "$BOT_USER_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Unable to determine GitHub App bot user ID"
+            exit 1
+          fi
+
+          git config --local user.name "$BOT_NAME"
+          git config --local user.email "${BOT_USER_ID}+${BOT_NAME}@users.noreply.github.com"
+
+          echo "Git bot identity configured"
+          git config --local user.name
+          git config --local user.email
+
+      - name: Create Automation Branch
+        id: automation-branch
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          BRANCH_NAME="automation/api-gateway/sha-${GITHUB_SHA}"
+
+          git check-ref-format --branch "$BRANCH_NAME"
+
+          git switch -c "$BRANCH_NAME"
+
+          echo "branch_name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+
+          echo "Automation branch: $BRANCH_NAME"
+
+      - name: Commit GitOps Configuration
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          VALUES_FILE="argocd/environments/dev/values/api-gateway-values.yaml"
+
+          git add -- "$VALUES_FILE"
+
+          git diff --cached --check
+
+          git commit -m "chore(gitops): update API Gateway image to ${IMAGE_TAG}"
+
+          git log -1 --oneline
+
+      - name: Push Automation Branch
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: infrastructure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.gitops-token.outputs.token }}
+          BRANCH_NAME: ${{ steps.automation-branch.outputs.branch_name }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          REMOTE_REF="refs/heads/${BRANCH_NAME}"
+
+          authenticated_git() {
+            git -c credential.helper= \
+              -c 'credential.helper=!gh auth git-credential' \
+              "$@"
+          }
+
+          EXISTING_BRANCH=$(authenticated_git ls-remote \
+            --heads origin "$REMOTE_REF")
+
+          if [[ -n "$EXISTING_BRANCH" ]]; then
+            echo "Automation branch already exists"
+
+            authenticated_git fetch --no-tags origin "$REMOTE_REF"
+
+            if [[ "$(git rev-parse 'HEAD^{tree}')" != "$(git rev-parse 'FETCH_HEAD^{tree}')" ]]; then
+              echo "::error::Existing automation branch contains different changes"
+              exit 1
+            fi
+
+            echo "Existing branch contains the expected configuration"
+            echo "Skipping duplicate push"
+            exit 0
+          fi
+
+          authenticated_git push \
+            --force-with-lease="${REMOTE_REF}:" \
+            origin "HEAD:${REMOTE_REF}"
+
+          echo "Automation branch pushed successfully"
+
+      - name: Recheck Latest Application Release
+        if: steps.changes.outputs.has_changes == 'true'
+        shell: bash
+        run: |
+          SOURCE_REPOSITORY_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+
+          LATEST_MAIN_SHA=$(git ls-remote \
+            "$SOURCE_REPOSITORY_URL" \
+            refs/heads/main |
+            awk '{print $1}')
+
+          if [[ "$LATEST_MAIN_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release is no longer current. Pull request creation blocked."
+            exit 1
+          fi
+
+          echo "Application release is still current"
+
+      - name: Create GitOps Pull Request
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: infrastructure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.gitops-token.outputs.token }}
+          BRANCH_NAME: ${{ steps.automation-branch.outputs.branch_name }}
+        run: |
+          INFRA_REPOSITORY="Event-ticket-system-management/event-ticketing-infrastructure"
+
+          EXISTING_PRS=$(gh pr list \
+            --repo "$INFRA_REPOSITORY" \
+            --head "$BRANCH_NAME" \
+            --base develop \
+            --state all \
+            --json number,state,url)
+
+          OPEN_COUNT=$(jq '[.[] | select(.state == "OPEN")] | length' \
+            <<< "$EXISTING_PRS")
+
+          TOTAL_COUNT=$(jq 'length' <<< "$EXISTING_PRS")
+
+          if [[ "$OPEN_COUNT" == "1" ]]; then
+            echo "An open GitOps pull request already exists"
+
+            jq -r '.[] | select(.state == "OPEN") | .url' \
+              <<< "$EXISTING_PRS"
+
+            exit 0
+          fi
+
+          if [[ "$TOTAL_COUNT" != "0" ]]; then
+            echo "::error::Existing pull request history requires manual review"
+            exit 1
+          fi
+
+          PR_TITLE="chore(gitops): update API Gateway image to ${IMAGE_TAG}"
+
+          PR_BODY=$(cat <<EOF
+          ## Automated API Gateway Release
+
+          Updates the API Gateway image configuration for the Dev environment.
+
+          ### Verified Image Metadata
+
+          - Repository: ${IMAGE_REPOSITORY}
+          - Tag: ${IMAGE_TAG}
+          - Digest: ${IMAGE_DIGEST}
+          - Source commit: ${GITHUB_SHA}
+
+          ### Validation
+
+          - Application tests passed
+          - Trivy vulnerability security gate passed
+          - Trivy secret security gate passed
+          - Registry digest verified
+          - Helm values change scope validated
+          - Helm lint passed
+          - Rendered Deployment image verified
+
+          ### Release Workflow
+
+          ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          This pull request was automatically generated by the API Gateway Release Pipeline.
+          Manual review and merge are required.
+          EOF
+          )
+
+          gh pr create \
+            --repo "$INFRA_REPOSITORY" \
+            --base develop \
+            --head "$BRANCH_NAME" \
+            --title "$PR_TITLE" \
+            --body "$PR_BODY"
