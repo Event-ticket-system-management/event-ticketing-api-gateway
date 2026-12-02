@@ -187,3 +187,216 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           echo "Verified image: ${IMAGE_REPOSITORY}@${REGISTRY_DIGEST}"
+
+  update-gitops:
+    name: Update GitOps Repository
+    needs: publish
+    runs-on: ubuntu-latest
+
+    permissions: { }
+
+    env:
+      IMAGE_REPOSITORY: ${{ needs.publish.outputs.image_repository }}
+      IMAGE_TAG: ${{ needs.publish.outputs.image_tag }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.image_digest }}
+
+    steps:
+      - name: Generate GitHub App Token
+        id: gitops-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: Event-ticket-system-management
+          repositories: event-ticketing-infrastructure
+          permission-contents: write
+          permission-pull-requests: write
+          skip-token-revoke: false
+
+      - name: Checkout Infrastructure Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Event-ticket-system-management/event-ticketing-infrastructure
+          ref: develop
+          token: ${{ steps.gitops-token.outputs.token }}
+          path: infrastructure
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate Published Image Metadata
+        shell: bash
+        run: |
+          EXPECTED_REPOSITORY="ghcr.io/event-ticket-system-management/event-ticketing-api-gateway"
+          EXPECTED_TAG="sha-${GITHUB_SHA}"
+
+          if [[ "$IMAGE_REPOSITORY" != "$EXPECTED_REPOSITORY" ]]; then
+            echo "::error::Unexpected image repository"
+            exit 1
+          fi
+
+          if [[ "$IMAGE_TAG" != "$EXPECTED_TAG" ]]; then
+            echo "::error::Image tag does not match release commit"
+            exit 1
+          fi
+
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Invalid image digest"
+            exit 1
+          fi
+
+          echo "Published image metadata validated successfully"
+          echo "Repository: $IMAGE_REPOSITORY"
+          echo "Tag: $IMAGE_TAG"
+          echo "Digest: $IMAGE_DIGEST"
+
+      - name: Install yq
+        shell: bash
+        run: |
+          YQ_VERSION="v4.54.3"
+          YQ_SHA256="129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973"
+          YQ_BINARY="$RUNNER_TEMP/yq"
+
+          curl --fail --silent --show-error --location \
+            "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" \
+            --output "$YQ_BINARY"
+
+          printf '%s  %s\n' "$YQ_SHA256" "$YQ_BINARY" |
+            sha256sum --check
+
+          chmod 755 "$YQ_BINARY"
+
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Verify yq Installation
+        shell: bash
+        run: |
+          command -v yq
+          yq --version
+          yq --version | grep -F 'version v4.54.3'
+
+      - name: Update API Gateway Helm Values
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          VALUES_FILE="argocd/environments/dev/values/api-gateway-values.yaml"
+
+          if [[ ! -f "$VALUES_FILE" ]]; then
+            echo "::error::API Gateway values file not found"
+            exit 1
+          fi
+
+          echo "Current image configuration:"
+          yq '.image' "$VALUES_FILE"
+
+          yq -i '
+            .image.repository = strenv(IMAGE_REPOSITORY) |
+            .image.tag = strenv(IMAGE_TAG) |
+            .image.digest = strenv(IMAGE_DIGEST)
+          ' "$VALUES_FILE"
+
+          echo "Updated image configuration:"
+          yq '.image' "$VALUES_FILE"
+
+          echo "Helm values changes:"
+          git diff -- "$VALUES_FILE"
+
+      - name: Validate Updated Image Values
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          VALUES_FILE="argocd/environments/dev/values/api-gateway-values.yaml"
+
+          yq -e '
+            .image.repository == strenv(IMAGE_REPOSITORY) and
+            .image.tag == strenv(IMAGE_TAG) and
+            .image.digest == strenv(IMAGE_DIGEST)
+          ' "$VALUES_FILE" > /dev/null
+
+          echo "Updated image metadata is correct"
+
+      - name: Validate Helm Values Change Scope
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          VALUES_FILE="argocd/environments/dev/values/api-gateway-values.yaml"
+
+          FILTER='del(.image.repository, .image.tag, .image.digest)'
+
+          git show "HEAD:$VALUES_FILE" |
+            yq -o=json "$FILTER" |
+            jq -S . > "$RUNNER_TEMP/original-values.json"
+
+          yq -o=json "$FILTER" "$VALUES_FILE" |
+            jq -S . > "$RUNNER_TEMP/updated-values.json"
+
+          diff -u \
+            "$RUNNER_TEMP/original-values.json" \
+            "$RUNNER_TEMP/updated-values.json"
+
+          git diff --check
+
+          echo "Unrelated Helm values remain unchanged"
+
+      - name: Install Helm
+        shell: bash
+        run: |
+          HELM_VERSION="v4.3.2"
+          HELM_SHA256="d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983"
+          HELM_ARCHIVE="$RUNNER_TEMP/helm.tar.gz"
+
+          curl --fail --silent --show-error --location \
+            "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+            --output "$HELM_ARCHIVE"
+
+          printf '%s  %s\n' "$HELM_SHA256" "$HELM_ARCHIVE" |
+            sha256sum --check
+
+          tar -xzf "$HELM_ARCHIVE" \
+            -C "$RUNNER_TEMP" linux-amd64/helm
+
+          install -m 755 \
+            "$RUNNER_TEMP/linux-amd64/helm" \
+            "$RUNNER_TEMP/helm"
+
+      - name: Verify Helm Installation
+        shell: bash
+        run: |
+          command -v helm
+          helm version --short
+          helm version --short | grep -E '^v4\.3\.2(\+|$)'
+
+      - name: Lint API Gateway Helm Chart
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          helm lint helm/charts/api-gateway \
+            --strict \
+            --values argocd/environments/dev/values/api-gateway-values.yaml
+
+      - name: Verify Rendered Deployment Image
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          EXPECTED_IMAGE="${IMAGE_REPOSITORY}@${IMAGE_DIGEST}"
+
+          helm template api-gateway helm/charts/api-gateway \
+            --namespace event-ticketing-argocd-dev \
+            --values argocd/environments/dev/values/api-gateway-values.yaml \
+            --show-only templates/deployment.yaml \
+            > "$RUNNER_TEMP/api-gateway-deployment.yaml"
+
+          RENDERED_IMAGE=$(yq -e '
+            .spec.template.spec.containers[] |
+            select(.name == "api-gateway") |
+            .image
+          ' "$RUNNER_TEMP/api-gateway-deployment.yaml")
+
+          echo "Expected image: $EXPECTED_IMAGE"
+          echo "Rendered image: $RENDERED_IMAGE"
+
+          if [[ "$RENDERED_IMAGE" != "$EXPECTED_IMAGE" ]]; then
+            echo "::error::Rendered Deployment image does not match verified image digest"
+            exit 1
+          fi
+
+          echo "Rendered Deployment image verified successfully"
