@@ -1,0 +1,15 @@
+# Exclude everything by default
+**
+
+# Include required Docker build inputs
+!Dockerfile
+!.dockerignore
+!pom.xml
+!src/
+!src/**
+
+# Exclude sensitive files
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
