@@ -60,6 +60,12 @@ jobs:
 
     permissions:
       contents: read
+      packages: write
+
+    outputs:
+      image_repository: ${{ steps.metadata.outputs.image_repository }}
+      image_tag: ${{ steps.metadata.outputs.image_tag }}
+      image_digest: ${{ steps.metadata.outputs.image_digest }}
 
     steps:
       - name: Checkout Release Source
@@ -100,3 +106,84 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=api-gateway-release
           cache-to: type=gha,mode=max,scope=api-gateway-release
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: 'v0.77.0'
+          cache: 'false'
+
+      - name: Verify Trivy Installation
+        run: trivy --version
+
+      - name: Scan Image for Vulnerabilities
+        run: |
+          trivy image \
+            --image-src docker \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --no-progress \
+            "$IMAGE_REF"
+
+      - name: Scan Image for Secrets
+        run: |
+          trivy image \
+            --image-src docker \
+            --scanners secret \
+            --image-config-scanners secret \
+            --exit-code 1 \
+            --no-progress \
+            "$IMAGE_REF"
+
+      - name: Authenticate with GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USERNAME: ${{ github.actor }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io \
+              --username "$GHCR_USERNAME" \
+              --password-stdin
+
+      - name: Push Verified Image to GHCR
+        shell: bash
+        run: |
+          docker push "$IMAGE_REF" |
+            tee "$RUNNER_TEMP/image-push.log"
+
+      - name: Verify Registry Digest and Export Metadata
+        id: metadata
+        shell: bash
+        run: |
+          PUSHED_DIGEST=$(awk '/digest: sha256:/ {
+            for (i=1; i<=NF; i++)
+              if ($i == "digest:") print $(i+1)
+          }' "$RUNNER_TEMP/image-push.log")
+
+          REGISTRY_DIGEST=$(docker buildx imagetools inspect \
+            "$IMAGE_REF" \
+            --format '{{.Manifest.Digest}}')
+
+          if [[ ! "$PUSHED_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Invalid pushed image digest"
+            exit 1
+          fi
+
+          if [[ ! "$REGISTRY_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Invalid registry image digest"
+            exit 1
+          fi
+
+          if [[ "$PUSHED_DIGEST" != "$REGISTRY_DIGEST" ]]; then
+            echo "::error::Pushed digest does not match registry digest"
+            exit 1
+          fi
+
+          {
+            echo "image_repository=$IMAGE_REPOSITORY"
+            echo "image_tag=$IMAGE_TAG"
+            echo "image_digest=$REGISTRY_DIGEST"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Verified image: ${IMAGE_REPOSITORY}@${REGISTRY_DIGEST}"
