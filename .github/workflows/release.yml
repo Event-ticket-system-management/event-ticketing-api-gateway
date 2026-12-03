@@ -1,0 +1,643 @@
+name: API Gateway Release Pipeline
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: api-gateway-release
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  validate:
+    name: Validate Release Source
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Release Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Grant Execute Permission for Maven Wrapper
+        run: chmod +x mvnw
+
+      - name: Run Unit & Integration Tests
+        env:
+          SPRING_PROFILES_ACTIVE: test
+          SPRING_CLOUD_CONFIG_ENABLED: 'false'
+        run: ./mvnw clean verify
+
+      - name: Upload Release Test Reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: api-gateway-release-test-reports
+          path: |
+            target/surefire-reports/
+            target/failsafe-reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+  publish:
+    name: Build, Scan and Publish Image
+    needs: validate
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      image_repository: ${{ steps.metadata.outputs.image_repository }}
+      image_tag: ${{ steps.metadata.outputs.image_tag }}
+      image_digest: ${{ steps.metadata.outputs.image_digest }}
+
+    steps:
+      - name: Checkout Release Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Generate Image Metadata
+        run: |
+          IMAGE_REPOSITORY="ghcr.io/event-ticket-system-management/event-ticketing-api-gateway"
+          IMAGE_TAG="sha-${GITHUB_SHA}"
+          IMAGE_REF="${IMAGE_REPOSITORY}:${IMAGE_TAG}"
+
+          {
+            echo "IMAGE_REPOSITORY=$IMAGE_REPOSITORY"
+            echo "IMAGE_TAG=$IMAGE_TAG"
+            echo "IMAGE_REF=$IMAGE_REF"
+          } >> "$GITHUB_ENV"
+
+          echo "Release image: $IMAGE_REF"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build Release Image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_REF }}
+          labels: |
+            org.opencontainers.image.title=Event Ticketing API Gateway
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=api-gateway-release
+          cache-to: type=gha,mode=max,scope=api-gateway-release
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: 'v0.77.0'
+          cache: 'false'
+
+      - name: Verify Trivy Installation
+        run: trivy --version
+
+      - name: Scan Image for Vulnerabilities
+        run: |
+          trivy image \
+            --image-src docker \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --no-progress \
+            "$IMAGE_REF"
+
+      - name: Scan Image for Secrets
+        run: |
+          trivy image \
+            --image-src docker \
+            --scanners secret \
+            --image-config-scanners secret \
+            --exit-code 1 \
+            --no-progress \
+            "$IMAGE_REF"
+
+      - name: Authenticate with GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USERNAME: ${{ github.actor }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io \
+              --username "$GHCR_USERNAME" \
+              --password-stdin
+
+      - name: Push Verified Image to GHCR
+        shell: bash
+        run: |
+          docker push "$IMAGE_REF" |
+            tee "$RUNNER_TEMP/image-push.log"
+
+      - name: Verify Registry Digest and Export Metadata
+        id: metadata
+        shell: bash
+        run: |
+          PUSHED_DIGEST=$(awk '/digest: sha256:/ {
+            for (i=1; i<=NF; i++)
+              if ($i == "digest:") print $(i+1)
+          }' "$RUNNER_TEMP/image-push.log")
+
+          REGISTRY_DIGEST=$(docker buildx imagetools inspect \
+            "$IMAGE_REF" \
+            --format '{{.Manifest.Digest}}')
+
+          if [[ ! "$PUSHED_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Invalid pushed image digest"
+            exit 1
+          fi
+
+          if [[ ! "$REGISTRY_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Invalid registry image digest"
+            exit 1
+          fi
+
+          if [[ "$PUSHED_DIGEST" != "$REGISTRY_DIGEST" ]]; then
+            echo "::error::Pushed digest does not match registry digest"
+            exit 1
+          fi
+
+          {
+            echo "image_repository=$IMAGE_REPOSITORY"
+            echo "image_tag=$IMAGE_TAG"
+            echo "image_digest=$REGISTRY_DIGEST"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Verified image: ${IMAGE_REPOSITORY}@${REGISTRY_DIGEST}"
+
+  update-gitops:
+    name: Update GitOps Repository
+    needs: publish
+    runs-on: ubuntu-latest
+
+    permissions: { }
+
+    env:
+      IMAGE_REPOSITORY: ${{ needs.publish.outputs.image_repository }}
+      IMAGE_TAG: ${{ needs.publish.outputs.image_tag }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.image_digest }}
+
+    steps:
+      - name: Generate GitHub App Token
+        id: gitops-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: Event-ticket-system-management
+          repositories: event-ticketing-infrastructure
+          permission-contents: write
+          permission-pull-requests: write
+          skip-token-revoke: false
+
+      - name: Checkout Infrastructure Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Event-ticket-system-management/event-ticketing-infrastructure
+          ref: develop
+          token: ${{ steps.gitops-token.outputs.token }}
+          path: infrastructure
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate Published Image Metadata
+        shell: bash
+        run: |
+          EXPECTED_REPOSITORY="ghcr.io/event-ticket-system-management/event-ticketing-api-gateway"
+          EXPECTED_TAG="sha-${GITHUB_SHA}"
+
+          if [[ "$IMAGE_REPOSITORY" != "$EXPECTED_REPOSITORY" ]]; then
+            echo "::error::Unexpected image repository"
+            exit 1
+          fi
+
+          if [[ "$IMAGE_TAG" != "$EXPECTED_TAG" ]]; then
+            echo "::error::Image tag does not match release commit"
+            exit 1
+          fi
+
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Invalid image digest"
+            exit 1
+          fi
+
+          echo "Published image metadata validated successfully"
+          echo "Repository: $IMAGE_REPOSITORY"
+          echo "Tag: $IMAGE_TAG"
+          echo "Digest: $IMAGE_DIGEST"
+
+      - name: Install yq
+        shell: bash
+        run: |
+          YQ_VERSION="v4.54.3"
+          YQ_SHA256="129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973"
+          YQ_BINARY="$RUNNER_TEMP/yq"
+
+          curl --fail --silent --show-error --location \
+            "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" \
+            --output "$YQ_BINARY"
+
+          printf '%s  %s\n' "$YQ_SHA256" "$YQ_BINARY" |
+            sha256sum --check
+
+          chmod 755 "$YQ_BINARY"
+
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Verify yq Installation
+        shell: bash
+        run: |
+          command -v yq
+          yq --version
+          yq --version | grep -F 'version v4.54.3'
+
+      - name: Update API Gateway Helm Values
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          VALUES_FILE="argocd/environments/dev/values/api-gateway-values.yaml"
+
+          if [[ ! -f "$VALUES_FILE" ]]; then
+            echo "::error::API Gateway values file not found"
+            exit 1
+          fi
+
+          echo "Current image configuration:"
+          yq '.image' "$VALUES_FILE"
+
+          yq -i '
+            .image.repository = strenv(IMAGE_REPOSITORY) |
+            .image.tag = strenv(IMAGE_TAG) |
+            .image.digest = strenv(IMAGE_DIGEST)
+          ' "$VALUES_FILE"
+
+          echo "Updated image configuration:"
+          yq '.image' "$VALUES_FILE"
+
+          echo "Helm values changes:"
+          git diff -- "$VALUES_FILE"
+
+      - name: Validate Updated Image Values
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          VALUES_FILE="argocd/environments/dev/values/api-gateway-values.yaml"
+
+          yq -e '
+            .image.repository == strenv(IMAGE_REPOSITORY) and
+            .image.tag == strenv(IMAGE_TAG) and
+            .image.digest == strenv(IMAGE_DIGEST)
+          ' "$VALUES_FILE" > /dev/null
+
+          echo "Updated image metadata is correct"
+
+      - name: Validate Helm Values Change Scope
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          VALUES_FILE="argocd/environments/dev/values/api-gateway-values.yaml"
+
+          FILTER='del(.image.repository, .image.tag, .image.digest)'
+
+          git show "HEAD:$VALUES_FILE" |
+            yq -o=json "$FILTER" |
+            jq -S . > "$RUNNER_TEMP/original-values.json"
+
+          yq -o=json "$FILTER" "$VALUES_FILE" |
+            jq -S . > "$RUNNER_TEMP/updated-values.json"
+
+          diff -u \
+            "$RUNNER_TEMP/original-values.json" \
+            "$RUNNER_TEMP/updated-values.json"
+
+          git diff --check
+
+          echo "Unrelated Helm values remain unchanged"
+
+      - name: Install Helm
+        shell: bash
+        run: |
+          HELM_VERSION="v4.3.2"
+          HELM_SHA256="d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983"
+          HELM_ARCHIVE="$RUNNER_TEMP/helm.tar.gz"
+
+          curl --fail --silent --show-error --location \
+            "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+            --output "$HELM_ARCHIVE"
+
+          printf '%s  %s\n' "$HELM_SHA256" "$HELM_ARCHIVE" |
+            sha256sum --check
+
+          tar -xzf "$HELM_ARCHIVE" \
+            -C "$RUNNER_TEMP" linux-amd64/helm
+
+          install -m 755 \
+            "$RUNNER_TEMP/linux-amd64/helm" \
+            "$RUNNER_TEMP/helm"
+
+      - name: Verify Helm Installation
+        shell: bash
+        run: |
+          command -v helm
+          helm version --short
+          helm version --short | grep -E '^v4\.3\.2(\+|$)'
+
+      - name: Lint API Gateway Helm Chart
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          helm lint helm/charts/api-gateway \
+            --strict \
+            --values argocd/environments/dev/values/api-gateway-values.yaml
+
+      - name: Verify Rendered Deployment Image
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          EXPECTED_IMAGE="${IMAGE_REPOSITORY}@${IMAGE_DIGEST}"
+
+          helm template api-gateway helm/charts/api-gateway \
+            --namespace event-ticketing-argocd-dev \
+            --values argocd/environments/dev/values/api-gateway-values.yaml \
+            --show-only templates/deployment.yaml \
+            > "$RUNNER_TEMP/api-gateway-deployment.yaml"
+
+          RENDERED_IMAGE=$(yq -e '
+            .spec.template.spec.containers[] |
+            select(.name == "api-gateway") |
+            .image
+          ' "$RUNNER_TEMP/api-gateway-deployment.yaml")
+
+          echo "Expected image: $EXPECTED_IMAGE"
+          echo "Rendered image: $RENDERED_IMAGE"
+
+          if [[ "$RENDERED_IMAGE" != "$EXPECTED_IMAGE" ]]; then
+            echo "::error::Rendered Deployment image does not match verified image digest"
+            exit 1
+          fi
+
+          echo "Rendered Deployment image verified successfully"
+
+      - name: Verify Latest Application Release
+        shell: bash
+        run: |
+          SOURCE_REPOSITORY_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+
+          LATEST_MAIN_SHA=$(git ls-remote \
+            "$SOURCE_REPOSITORY_URL" \
+            refs/heads/main |
+            awk '{print $1}')
+
+          if [[ ! "$LATEST_MAIN_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::Unable to determine latest main commit"
+            exit 1
+          fi
+
+          echo "Release commit: $GITHUB_SHA"
+          echo "Latest main commit: $LATEST_MAIN_SHA"
+
+          if [[ "$GITHUB_SHA" != "$LATEST_MAIN_SHA" ]]; then
+            echo "::error::Stale release detected. GitOps update blocked."
+            exit 1
+          fi
+
+          echo "Latest application release verified successfully"
+
+      - name: Detect GitOps Configuration Changes
+        id: changes
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          VALUES_FILE="argocd/environments/dev/values/api-gateway-values.yaml"
+
+          CHANGED_FILES=$(git status --porcelain)
+
+          if [[ -z "$CHANGED_FILES" ]]; then
+            echo "No GitOps configuration changes required"
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$CHANGED_FILES" != " M $VALUES_FILE" ]]; then
+            echo "::error::Unexpected repository changes detected"
+            git status --short
+            exit 1
+          fi
+
+          echo "GitOps configuration changes detected"
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+          git diff --stat -- "$VALUES_FILE"
+
+      - name: Configure Git Bot Identity
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: infrastructure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.gitops-token.outputs.token }}
+          APP_SLUG: ${{ steps.gitops-token.outputs.app-slug }}
+        run: |
+          BOT_NAME="${APP_SLUG}[bot]"
+
+          BOT_USER_ID=$(gh api "/users/${BOT_NAME}" --jq '.id')
+
+          if [[ ! "$BOT_USER_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Unable to determine GitHub App bot user ID"
+            exit 1
+          fi
+
+          git config --local user.name "$BOT_NAME"
+          git config --local user.email "${BOT_USER_ID}+${BOT_NAME}@users.noreply.github.com"
+
+          echo "Git bot identity configured"
+          git config --local user.name
+          git config --local user.email
+
+      - name: Create Automation Branch
+        id: automation-branch
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          BRANCH_NAME="automation/api-gateway/sha-${GITHUB_SHA}"
+
+          git check-ref-format --branch "$BRANCH_NAME"
+
+          git switch -c "$BRANCH_NAME"
+
+          echo "branch_name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+
+          echo "Automation branch: $BRANCH_NAME"
+
+      - name: Commit GitOps Configuration
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: infrastructure
+        shell: bash
+        run: |
+          VALUES_FILE="argocd/environments/dev/values/api-gateway-values.yaml"
+
+          git add -- "$VALUES_FILE"
+
+          git diff --cached --check
+
+          git commit -m "chore(gitops): update API Gateway image to ${IMAGE_TAG}"
+
+          git log -1 --oneline
+
+      - name: Push Automation Branch
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: infrastructure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.gitops-token.outputs.token }}
+          BRANCH_NAME: ${{ steps.automation-branch.outputs.branch_name }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          REMOTE_REF="refs/heads/${BRANCH_NAME}"
+
+          authenticated_git() {
+            git -c credential.helper= \
+              -c 'credential.helper=!gh auth git-credential' \
+              "$@"
+          }
+
+          EXISTING_BRANCH=$(authenticated_git ls-remote \
+            --heads origin "$REMOTE_REF")
+
+          if [[ -n "$EXISTING_BRANCH" ]]; then
+            echo "Automation branch already exists"
+
+            authenticated_git fetch --no-tags origin "$REMOTE_REF"
+
+            if [[ "$(git rev-parse 'HEAD^{tree}')" != "$(git rev-parse 'FETCH_HEAD^{tree}')" ]]; then
+              echo "::error::Existing automation branch contains different changes"
+              exit 1
+            fi
+
+            echo "Existing branch contains the expected configuration"
+            echo "Skipping duplicate push"
+            exit 0
+          fi
+
+          authenticated_git push \
+            --force-with-lease="${REMOTE_REF}:" \
+            origin "HEAD:${REMOTE_REF}"
+
+          echo "Automation branch pushed successfully"
+
+      - name: Recheck Latest Application Release
+        if: steps.changes.outputs.has_changes == 'true'
+        shell: bash
+        run: |
+          SOURCE_REPOSITORY_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+
+          LATEST_MAIN_SHA=$(git ls-remote \
+            "$SOURCE_REPOSITORY_URL" \
+            refs/heads/main |
+            awk '{print $1}')
+
+          if [[ "$LATEST_MAIN_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release is no longer current. Pull request creation blocked."
+            exit 1
+          fi
+
+          echo "Application release is still current"
+
+      - name: Create GitOps Pull Request
+        if: steps.changes.outputs.has_changes == 'true'
+        working-directory: infrastructure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.gitops-token.outputs.token }}
+          BRANCH_NAME: ${{ steps.automation-branch.outputs.branch_name }}
+        run: |
+          INFRA_REPOSITORY="Event-ticket-system-management/event-ticketing-infrastructure"
+
+          EXISTING_PRS=$(gh pr list \
+            --repo "$INFRA_REPOSITORY" \
+            --head "$BRANCH_NAME" \
+            --base develop \
+            --state all \
+            --json number,state,url)
+
+          OPEN_COUNT=$(jq '[.[] | select(.state == "OPEN")] | length' \
+            <<< "$EXISTING_PRS")
+
+          TOTAL_COUNT=$(jq 'length' <<< "$EXISTING_PRS")
+
+          if [[ "$OPEN_COUNT" == "1" ]]; then
+            echo "An open GitOps pull request already exists"
+
+            jq -r '.[] | select(.state == "OPEN") | .url' \
+              <<< "$EXISTING_PRS"
+
+            exit 0
+          fi
+
+          if [[ "$TOTAL_COUNT" != "0" ]]; then
+            echo "::error::Existing pull request history requires manual review"
+            exit 1
+          fi
+
+          PR_TITLE="chore(gitops): update API Gateway image to ${IMAGE_TAG}"
+
+          PR_BODY=$(cat <<EOF
+          ## Automated API Gateway Release
+
+          Updates the API Gateway image configuration for the Dev environment.
+
+          ### Verified Image Metadata
+
+          - Repository: ${IMAGE_REPOSITORY}
+          - Tag: ${IMAGE_TAG}
+          - Digest: ${IMAGE_DIGEST}
+          - Source commit: ${GITHUB_SHA}
+
+          ### Validation
+
+          - Application tests passed
+          - Trivy vulnerability security gate passed
+          - Trivy secret security gate passed
+          - Registry digest verified
+          - Helm values change scope validated
+          - Helm lint passed
+          - Rendered Deployment image verified
+
+          ### Release Workflow
+
+          ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          This pull request was automatically generated by the API Gateway Release Pipeline.
+          Manual review and merge are required.
+          EOF
+          )
+
+          gh pr create \
+            --repo "$INFRA_REPOSITORY" \
+            --base develop \
+            --head "$BRANCH_NAME" \
+            --title "$PR_TITLE" \
+            --body "$PR_BODY"
